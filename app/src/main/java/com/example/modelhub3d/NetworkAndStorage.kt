@@ -1,29 +1,33 @@
 package com.example.modelhub3d
 
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Base64
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-object AppConfig {
-    // Вставьте ваш App Token с https://www.thingiverse.com/apps/create
-    const val THINGIVERSE_TOKEN = "ВСТАВЬТЕ_ВАШ_ТОКЕН_СЮДА"
-}
-
 enum class ModelPlatform(val title: String) {
-    THINGIVERSE("Thingiverse"),
     PRINTABLES("Printables"),
     MAKERWORLD("MakerWorld"),
+    THINGIVERSE("Thingiverse"),
     CULTS3D("Cults3D"),
     THANGS("Thangs"),
     GRABCAD("GrabCAD");
@@ -31,12 +35,12 @@ enum class ModelPlatform(val title: String) {
     fun buildSearchUrl(englishQuery: String): String {
         val q = URLEncoder.encode(englishQuery.trim(), "UTF-8")
         return when (this) {
-            THINGIVERSE -> "https://www.thingiverse.com/search?q=$q&type=things&sort=relevant"
-            PRINTABLES -> "https://www.printables.com/search/models?q=$q"
-            MAKERWORLD -> "https://makerworld.com/en/search/models?keyword=$q"
-            CULTS3D -> "https://cults3d.com/en/search?q=$q"
-            THANGS -> "https://thangs.com/search/$q?scope=all"
-            GRABCAD -> "https://grabcad.com/library?page=1&time=all_time&sort=recent&query=$q"
+            PRINTABLES -> if (q.isEmpty()) "https://www.printables.com/model" else "https://www.printables.com/search/models?q=$q"
+            MAKERWORLD -> if (q.isEmpty()) "https://makerworld.com/en" else "https://makerworld.com/en/search/models?keyword=$q"
+            THINGIVERSE -> if (q.isEmpty()) "https://www.thingiverse.com/" else "https://www.thingiverse.com/search?q=$q&type=things&sort=relevant"
+            CULTS3D -> if (q.isEmpty()) "https://cults3d.com/en" else "https://cults3d.com/en/search?q=$q"
+            THANGS -> if (q.isEmpty()) "https://thangs.com/" else "https://thangs.com/search/$q?scope=all"
+            GRABCAD -> if (q.isEmpty()) "https://grabcad.com/library" else "https://grabcad.com/library?page=1&time=all_time&sort=recent&query=$q"
         }
     }
 }
@@ -56,6 +60,85 @@ data class ThingFile(
     val sizeFormatted: String,
     val downloadUrl: String
 )
+
+data class FavoriteItem(
+    val url: String,
+    val title: String,
+    val platform: String
+)
+
+object AppPrefs {
+    private const val PREFS_NAME = "model_hub_3d_prefs"
+    private const val KEY_TOKEN = "thingiverse_token"
+    private const val KEY_FAVORITES = "favorites_list"
+
+    fun getThingiverseToken(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_TOKEN, "") ?: ""
+    }
+
+    fun setThingiverseToken(context: Context, token: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TOKEN, token.trim())
+            .apply()
+    }
+
+    fun getFavorites(context: Context): List<FavoriteItem> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_FAVORITES, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<FavoriteItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    FavoriteItem(
+                        url = obj.getString("url"),
+                        title = obj.getString("title"),
+                        platform = obj.optString("platform", "3D")
+                    )
+                )
+            }
+            list
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun toggleFavorite(context: Context, item: FavoriteItem): List<FavoriteItem> {
+        val current = getFavorites(context).toMutableList()
+        val existingIdx = current.indexOfFirst { it.url == item.url }
+        if (existingIdx >= 0) {
+            current.removeAt(existingIdx)
+        } else {
+            current.add(0, item)
+        }
+        saveFavorites(context, current)
+        return current
+    }
+
+    fun removeFavorite(context: Context, url: String): List<FavoriteItem> {
+        val current = getFavorites(context).filterNot { it.url == url }
+        saveFavorites(context, current)
+        return current
+    }
+
+    private fun saveFavorites(context: Context, list: List<FavoriteItem>) {
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(JSONObject().apply {
+                put("url", it.url)
+                put("title", it.title)
+                put("platform", it.platform)
+            })
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FAVORITES, arr.toString())
+            .apply()
+    }
+}
 
 object TranslatorRepository {
     private val cyrillicRegex = Regex("[а-яА-ЯёЁ]")
@@ -85,15 +168,9 @@ object TranslatorRepository {
 }
 
 object ThingiverseRepository {
-    suspend fun searchModels(englishQuery: String): Result<List<ThingModel>> = withContext(Dispatchers.IO) {
+    suspend fun searchModels(token: String, englishQuery: String): Result<List<ThingModel>> = withContext(Dispatchers.IO) {
         try {
-            val token = AppConfig.THINGIVERSE_TOKEN.trim()
-            if (token.isEmpty() || token.startsWith("ВСТАВЬТЕ")) {
-                return@withContext Result.failure(
-                    IllegalStateException("Укажите App Token Thingiverse в AppConfig.THINGIVERSE_TOKEN")
-                )
-            }
-
+            val cleanToken = token.trim()
             val encoded = URLEncoder.encode(englishQuery.trim(), "UTF-8")
             val endpoint = if (encoded.isEmpty()) {
                 "https://api.thingiverse.com/popular?per_page=24"
@@ -103,7 +180,7 @@ object ThingiverseRepository {
 
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Authorization", "Bearer $cleanToken")
                 setRequestProperty("Accept", "application/json")
                 connectTimeout = 10000
                 readTimeout = 10000
@@ -145,20 +222,20 @@ object ThingiverseRepository {
         }
     }
 
-    suspend fun getModelFiles(thingId: Long): Result<List<ThingFile>> = withContext(Dispatchers.IO) {
+    suspend fun getModelFiles(token: String, thingId: Long): Result<List<ThingFile>> = withContext(Dispatchers.IO) {
         try {
-            val token = AppConfig.THINGIVERSE_TOKEN.trim()
+            val cleanToken = token.trim()
             val url = URL("https://api.thingiverse.com/things/$thingId/files")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Authorization", "Bearer $cleanToken")
                 setRequestProperty("Accept", "application/json")
                 connectTimeout = 10000
                 readTimeout = 10000
             }
 
             if (conn.responseCode !in 200..299) {
-                return@withContext Result.failure(Exception("Не удалось загрузить список файлов: HTTP ${conn.responseCode}"))
+                return@withContext Result.failure(Exception("Не удалось загрузить файлы: HTTP ${conn.responseCode}"))
             }
 
             val arr = JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
@@ -168,7 +245,7 @@ object ThingiverseRepository {
                 val rawUrl = obj.optString("public_url").ifBlank { obj.optString("download_url") }
                 val finalUrl = if (rawUrl.contains("api.thingiverse.com")) {
                     val separator = if (rawUrl.contains("?")) "&" else "?"
-                    "$rawUrl${separator}access_token=$token"
+                    "$rawUrl${separator}access_token=$cleanToken"
                 } else {
                     rawUrl
                 }
@@ -193,6 +270,53 @@ object ThingiverseRepository {
         val kb = bytes / 1024.0
         val mb = kb / 1024.0
         return if (mb >= 1.0) String.format("%.1f МБ", mb) else String.format("%.0f КБ", kb)
+    }
+}
+
+class BlobDownloadBridge(private val context: Context) {
+    @JavascriptInterface
+    fun saveBlobBase64(base64Data: String, mimeType: String?, fileName: String?) {
+        try {
+            val cleanBase64 = base64Data.substringAfter("base64,", base64Data)
+            val bytes = Base64.decode(cleanBase64, Base64.DEFAULT)
+            val ext = when {
+                mimeType?.contains("zip") == true -> "zip"
+                mimeType?.contains("stl") == true -> "stl"
+                mimeType?.contains("3mf") == true -> "3mf"
+                else -> "zip"
+            }
+            val safeName = fileName?.takeIf { it.isNotBlank() && it != "null" }
+                ?: "model_${System.currentTimeMillis()}.$ext"
+            val mime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/3DModels")
+                }
+                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "3DModels"
+                )
+                if (!dir.exists()) dir.mkdirs()
+                FileOutputStream(File(dir, safeName)).use { it.write(bytes) }
+            }
+
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(context, "Сохранено: Download/3DModels/$safeName", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(context, "Ошибка сохранения файла: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 }
 
